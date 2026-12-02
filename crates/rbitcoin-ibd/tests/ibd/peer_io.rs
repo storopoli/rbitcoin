@@ -632,6 +632,7 @@ fn test_ctx(
         solicited_bytes: Arc::new(AtomicU64::new(0)),
         solicited_ms: Arc::new(AtomicU64::new(0)),
         light_decode: Arc::new(Semaphore::new(permits)),
+        heavy_inv_decode: Arc::new(Semaphore::new(1)),
         light: LightDecodes { tasks: Vec::new() },
         rate: PeerRateLimiter::default_limits(),
         logged_invalid_v2: false,
@@ -908,10 +909,10 @@ fn short_block_frames_score_like_other_frames() {
 fn light_permit_exhaustion_scores_like_other_frames() {
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(0);
     let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(!ctx.handle(Ok(frame)));
     assert!(body_rx.try_recv().is_err());
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(ctx.handle(Ok(frame)));
     match recv_body(&mut body_rx) {
         PeerEvent::Dead { reason, .. } => assert_eq!(reason, "peer misbehavior threshold"),
@@ -1572,4 +1573,124 @@ fn expect_addr_prefix(
     };
     assert_eq!(socket(&addrs[0].1), first);
     assert_eq!(socket(&addrs[MAX_ADDR_TO_SEND - 1].1), last);
+}
+
+/// IBD ignores `getdata` after charging the rate window, drops over-window
+/// large `inv` frames, and bounds in-flight large `inv` decodes through the
+/// nonwaiting per-reader and control-decode gates with reader-owned abort.
+#[test]
+fn ibd_large_inv_and_getdata_stay_bounded_and_reader_owned() {
+    use bitcoin::consensus::encode::Encodable;
+    use bitcoin::p2p::message_blockdata::Inventory;
+
+    let large_inv_payload = |tag: u8, count: usize| -> (Vec<BlockHash>, Vec<u8>) {
+        let hashes: Vec<BlockHash> = (0..count as u32)
+            .map(|i| {
+                let mut b = [tag; 32];
+                b[..4].copy_from_slice(&i.to_le_bytes());
+                BlockHash::from_byte_array(b)
+            })
+            .collect();
+        let items: Vec<Inventory> = hashes.iter().copied().map(Inventory::Block).collect();
+        let mut payload = Vec::new();
+        items.consensus_encode(&mut payload).unwrap();
+        (hashes, payload)
+    };
+
+    rt().block_on(async {
+        // 1. Malformed large getdata is charged and dropped without decoding,
+        // and repeated over-budget getdata still disconnects at threshold.
+        let (mut ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(2);
+        let bad_getdata = framed(*b"getdata\0\0\0\0\0", vec![0xffu8; 4096]);
+        assert!(bad_getdata.decode_is_cpu_heavy());
+        assert!(!ctx.dispatch_frame(bad_getdata));
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert!(
+            body_rx.try_recv().is_err(),
+            "IBD must drop getdata without decoding it"
+        );
+        assert!(ctrl_rx.try_recv().is_err());
+
+        // 2. Over-window large inv below threshold is scored and dropped, not decoded.
+        let (mut ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(2);
+        let (hashes, payload) = large_inv_payload(0x51, 65);
+        ctx.rate.max_bytes = 64;
+        let over_inv = framed(*b"inv\0\0\0\0\0\0\0\0\0", payload.clone());
+        assert!(over_inv.decode_is_cpu_heavy());
+        assert!(!ctx.dispatch_frame(over_inv));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
+        assert!(
+            ctrl_rx.try_recv().is_err(),
+            "over-window large inv below threshold must be dropped, not decoded"
+        );
+        assert!(ctx.dispatch_frame(framed(*b"inv\0\0\0\0\0\0\0\0\0", payload.clone())));
+        assert!(matches!(body_rx.try_recv(), Ok(PeerEvent::Dead { .. })));
+
+        // 3. Valid in-window large inv runs off-reactor in a reader-owned task
+        // and delivers BlocksInv.
+        let (mut ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(2);
+        assert!(!ctx.dispatch_frame(framed(*b"inv\0\0\0\0\0\0\0\0\0", payload.clone())));
+        assert_eq!(
+            ctx.light.tasks.len(),
+            1,
+            "large inv decode task must be owned by ctx.light for abort on disconnect"
+        );
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .expect("large inv delivered")
+            .expect("ctrl open");
+        assert!(
+            matches!(ev, PeerEvent::BlocksInv { hashes: got, .. } if got == hashes),
+            "expected 65 block hashes from large inv"
+        );
+        assert!(body_rx.try_recv().is_err());
+
+        // 4. Over-budget getdata still reaches misbehavior disconnect.
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        ctx.rate.max_bytes = 64;
+        assert!(!ctx.dispatch_frame(framed(*b"getdata\0\0\0\0\0", vec![0u8; 4096])));
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
+        assert!(ctx.dispatch_frame(framed(*b"getdata\0\0\0\0\0", vec![0u8; 4096])));
+        assert!(matches!(body_rx.try_recv(), Ok(PeerEvent::Dead { .. })));
+
+        // 5. Nonwaiting admission drops large inv when per-peer light,
+        // per-peer heavy-inv, or process control-decode permits are exhausted.
+        let (mut ctx, _, _, _) = test_ctx(0);
+        assert!(!ctx.dispatch_frame(framed(*b"inv\0\0\0\0\0\0\0\0\0", payload.clone())));
+        assert!(ctx.light.tasks.is_empty());
+
+        let (mut ctx, _, _, _) = test_ctx(2);
+        let held_inv = Arc::clone(&ctx.heavy_inv_decode)
+            .try_acquire_owned()
+            .expect("hold single heavy inv slot");
+        assert!(!ctx.dispatch_frame(framed(*b"inv\0\0\0\0\0\0\0\0\0", payload.clone())));
+        assert!(ctx.light.tasks.is_empty());
+        drop(held_inv);
+
+        let (mut ctx, _, _, _) = test_ctx(2);
+        let ctrl_permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+        let held_ctrl = Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+            .acquire_many_owned(ctrl_permits)
+            .await
+            .expect("hold every control decode permit");
+        assert!(!ctx.dispatch_frame(framed(*b"inv\0\0\0\0\0\0\0\0\0", payload.clone())));
+        assert!(ctx.light.tasks.is_empty());
+        drop(held_ctrl);
+
+        // 6. Malformed large inv that fits the window reports Dead via on_heavy_err.
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        let bad_inv = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0xffu8; 4096]);
+        assert!(!ctx.dispatch_frame(bad_inv));
+        assert_eq!(ctx.light.tasks.len(), 1);
+        let dead = tokio::time::timeout(std::time::Duration::from_secs(2), body_rx.recv())
+            .await
+            .expect("bad large inv dead event")
+            .expect("body open");
+        assert!(matches!(dead, PeerEvent::Dead { .. }));
+    });
 }

@@ -805,6 +805,7 @@ pub struct IbdReadCtx {
     pub solicited_bytes: Arc<AtomicU64>,
     pub solicited_ms: Arc<AtomicU64>,
     pub light_decode: Arc<Semaphore>,
+    pub heavy_inv_decode: Arc<Semaphore>,
     pub light: LightDecodes,
     /// Decoys, unknown types, light frames, short or unsolicited bodies, and
     /// heavy frames. Requested block bodies and the reply to each `getheaders`
@@ -894,10 +895,16 @@ impl IbdReadCtx {
         if frame.is_block() {
             return self.on_block(frame);
         }
+        if frame.is_getdata() {
+            return self.score_overflow(frame.payload.len());
+        }
         // Headers and notfound stay on the heavy decode pool.
         // A light frame that fits takes a permit without waiting.
         if !frame.decode_is_cpu_heavy() {
             return self.on_light(frame);
+        }
+        if frame.is_inv() {
+            return self.on_heavy_inv(frame);
         }
         self.on_heavy(frame)
     }
@@ -966,6 +973,42 @@ impl IbdReadCtx {
         let sinks = self.sinks.clone();
         let id = self.id;
         let task = tokio::spawn(decode_light_frame(id, self.net, sinks, frame, permit));
+        self.light.push(task);
+        false
+    }
+
+    /// Off-reactor large `inv` decode with nonwaiting per-peer and shared
+    /// control-decode admission, owned by `self.light` so disconnect aborts it.
+    fn on_heavy_inv(&mut self, frame: FramedMessage) -> bool {
+        let n = frame.payload.len();
+        match self.charge_frame(n) {
+            RateCharge::Disconnect => return true,
+            RateCharge::Over => return false,
+            RateCharge::Fits => {}
+        }
+        let Some(light_permit) = try_light_decode_permit(&self.light_decode) else {
+            return false;
+        };
+        let Some(inv_permit) = try_light_decode_permit(&self.heavy_inv_decode) else {
+            return false;
+        };
+        let Ok(ctrl_permit) = rbitcoin_net::msg_decode::ctrl_decode_semaphore()
+            .clone()
+            .try_acquire_owned()
+        else {
+            return false;
+        };
+        let sinks = self.sinks.clone();
+        let id = self.id;
+        let net = self.net;
+        let task = tokio::spawn(async move {
+            let _light = light_permit;
+            let _inv = inv_permit;
+            match rbitcoin_net::msg_decode::decode_with_permit(frame, ctrl_permit).await {
+                Ok(msg) => apply_decoded_message(id, net, &sinks, msg),
+                Err(e) => on_heavy_err(id, &sinks, e),
+            }
+        });
         self.light.push(task);
         false
     }
@@ -1070,6 +1113,7 @@ pub async fn read_ibd_peer(
         solicited_bytes,
         solicited_ms,
         light_decode,
+        heavy_inv_decode: Arc::new(Semaphore::new(1)),
         light: LightDecodes { tasks: Vec::new() },
         rate: PeerRateLimiter::default_limits(),
         logged_invalid_v2: false,
